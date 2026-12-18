@@ -655,36 +655,21 @@ foreach ($partnerships as &$p) {
     // If liquidations exist: weighted by liquidation principals
     // If no liquidations: use current rate (furthest lot)
     $total_liquidated_quantity = 0;
-    $average_principal_per_animal = $initial_cattle_count > 0 ? floatval($p['total_value']) / $initial_cattle_count : 0;
 
     if (count($liquidations) > 0) {
         $totalWeightedRate = 0;
         $totalPrincipal = 0;
-        $cumulative_estimated_principal = 0;
-        $cumulative_estimated_cattle = 0;
+        // Head count per liquidation: informed quantity or an estimate from the
+        // cumulative principal over ALL liquidations (informed ones included), so
+        // the total never exceeds the partnership's head. The frontend then sums
+        // only those within the chosen calculation date. Estimated values are
+        // flagged so the UI can mark them.
+        $liquidationHeadCounts = estimateLiquidationHeadCounts($memory['liquidations'], $initial_cattle_count, $p['total_value']);
 
-        // Iterate by reference so we can store the estimated cattle count (head)
-        // per liquidation. Cumulative tracker runs in chronological order over
-        // ALL liquidations; the frontend then sums only those within the chosen
-        // calculation date. Estimated values are flagged so the UI can mark them.
-        foreach ($memory['liquidations'] as &$liqRef) {
+        foreach ($memory['liquidations'] as $liqKey => &$liqRef) {
             $q = intval($liqRef['quantity'] ?? 0);
-            if ($q > 0) {
-                // Explicit head count provided
-                $liqRef['estimated_quantity'] = $q;
-                $liqRef['quantity_is_estimated'] = false;
-            } else if ($average_principal_per_animal > 0 && floatval($liqRef['amount_principal']) > 0) {
-                // Liquidation by value without explicit quantity (Cumulative Tracker)
-                $cumulative_estimated_principal += floatval($liqRef['amount_principal']);
-                $new_cumulative_cattle = round($cumulative_estimated_principal / $average_principal_per_animal);
-                $estimated_q = $new_cumulative_cattle - $cumulative_estimated_cattle;
-                $cumulative_estimated_cattle = $new_cumulative_cattle;
-                $liqRef['estimated_quantity'] = $estimated_q;
-                $liqRef['quantity_is_estimated'] = true;
-            } else {
-                $liqRef['estimated_quantity'] = 0;
-                $liqRef['quantity_is_estimated'] = false;
-            }
+            $liqRef['estimated_quantity'] = $liquidationHeadCounts[$liqKey] ?? 0;
+            $liqRef['quantity_is_estimated'] = ($q <= 0 && $liqRef['estimated_quantity'] > 0);
 
             // Totals (weighted rate and slaughtered head) consider only
             // liquidations effective up to the reference date for the backend summary.

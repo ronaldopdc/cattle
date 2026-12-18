@@ -512,24 +512,14 @@ foreach ($partnerships as $p) {
     }
 
     $total_liquidated_amount_up_to_end = 0;
-    $cumulative_estimated_principal = 0;
-    $cumulative_estimated_cattle = 0;
-    
-    foreach ($liquidations as $liq) {
+    $liquidationHeadCounts = estimateLiquidationHeadCounts($liquidations, $initial_cattle_count, $p['total_value']);
+
+    foreach ($liquidations as $liqKey => $liq) {
         if ($liq['date'] <= $endDateParam) {
             $total_liquidated_amount_up_to_end += floatval($liq['amount_total']);
         }
-        
-        $q = intval($liq['quantity'] ?? 0);
-        $estimated_q = 0;
-        if ($q > 0) {
-            $estimated_q = $q;
-        } else if ($average_principal_per_animal > 0 && floatval($liq['amount_principal']) > 0) {
-            $cumulative_estimated_principal += floatval($liq['amount_principal']);
-            $new_cumulative_cattle = round($cumulative_estimated_principal / $average_principal_per_animal);
-            $estimated_q = $new_cumulative_cattle - $cumulative_estimated_cattle;
-            $cumulative_estimated_cattle = $new_cumulative_cattle;
-        }
+
+        $estimated_q = $liquidationHeadCounts[$liqKey] ?? 0;
 
         $cash_flow_data[] = [
             'date' => $liq['date'],

@@ -488,6 +488,63 @@ function computeLotHeadBalances($lots, $liquidations, $targetDate, $avgPrincipal
 }
 
 /**
+ * Head count (cabeças) of each liquidation of ONE partnership: the informed
+ * quantity when there is one, otherwise an estimate from the principal.
+ *
+ * The estimate follows the cumulative principal of ALL liquidations, in date
+ * order: heads implied so far = round(cumulative principal / average principal
+ * per head), and each liquidation without quantity takes what that implies minus
+ * the heads already counted, informed ones included. Never more than the
+ * partnership's initial head count.
+ *
+ * Counting only the liquidations without quantity, as this was done before, made
+ * a partnership mixing both kinds slaughter more head than it had (e.g. 316
+ * informed + a final value-only liquidation estimated at 11 on 318 head).
+ *
+ * @param array $liquidations Raw rows of one partnership: date, quantity, amount_principal (id optional).
+ * @param int   $initialCattle Initial head count of the partnership.
+ * @param float $totalValue    Partnership total_value (initial principal).
+ * @return array Same keys as $liquidations => int head count.
+ */
+function estimateLiquidationHeadCounts($liquidations, $initialCattle, $totalValue)
+{
+    $initialCattle = intval($initialCattle);
+    $avg = $initialCattle > 0 ? floatval($totalValue) / $initialCattle : 0;
+
+    $keys = array_keys($liquidations);
+    usort($keys, function ($a, $b) use ($liquidations) {
+        $da = $liquidations[$a]['date'] ?? '';
+        $db = $liquidations[$b]['date'] ?? '';
+        if ($da !== $db) return strcmp($da, $db);
+        return intval($liquidations[$a]['id'] ?? 0) - intval($liquidations[$b]['id'] ?? 0);
+    });
+
+    $result = [];
+    $cumPrincipal = 0;
+    $cumCattle = 0;
+    foreach ($keys as $k) {
+        $liq = $liquidations[$k];
+        $q = intval($liq['quantity'] ?? 0);
+        $principal = floatval($liq['amount_principal'] ?? 0);
+        $cumPrincipal += $principal;
+
+        if ($q > 0) {
+            $result[$k] = $q;
+            $cumCattle += $q;
+        } else if ($avg > 0 && $principal > 0) {
+            $target = min($initialCattle, (int) round($cumPrincipal / $avg));
+            $est = max(0, $target - $cumCattle);
+            $result[$k] = $est;
+            $cumCattle += $est;
+        } else {
+            $result[$k] = 0;
+        }
+    }
+
+    return $result;
+}
+
+/**
  * Calculates the projected future balance of the partnership assuming no further liquidations.
  * 
  * @param float $currentBalance The current rolled balance

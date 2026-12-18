@@ -94,6 +94,37 @@
         document.getElementById('cashFlowModal').style.display = 'none';
     }
 
+    // Resumo por proprietário: Entradas/Saídas somam só o período, mas o Saldo
+    // parte do saldo anterior de cada proprietário (como a linha de total). Sem
+    // isso, quem comprou antes do período e liquidou dentro dele aparecia com
+    // saldo de cabeças negativo.
+    function buildOwnerSummary(dStart, dEnd) {
+        const totals = {};
+        const get = (owner) => totals[owner] || (totals[owner] = { in: 0, out: 0, c_in: 0, c_out: 0, prev: 0, c_prev: 0, moved: false });
+        tblCashFlowData.forEach(row => {
+            if (row.date > dEnd) return;
+            const t = get(row.owner_name);
+            const vIn = row.value_in || 0, vOut = row.value_out || 0;
+            const cIn = row.cattle_in || 0, cOut = row.cattle_out || 0;
+            if (row.date < dStart) {
+                t.prev += vIn - vOut;
+                t.c_prev += cIn - cOut;
+            } else {
+                t.in += vIn; t.out += vOut; t.c_in += cIn; t.c_out += cOut;
+                t.moved = true;
+            }
+        });
+        const result = {};
+        Object.entries(totals).forEach(([owner, t]) => {
+            // Lista quem movimentou no período ou ainda tem cabeças do saldo anterior.
+            if (!t.moved && t.c_prev === 0) return;
+            t.balance = t.prev + t.in - t.out;
+            t.c_balance = t.c_prev + t.c_in - t.c_out;
+            result[owner] = t;
+        });
+        return result;
+    }
+
     function renderCashFlowTable() {
         const tbody = document.getElementById('cashFlowTableBody');
         const dStart = document.getElementById('cfDateStart').value;
@@ -221,16 +252,7 @@
 
         // Summary by Owner
         if (filteredData.length > 0) {
-            const partnerTotals = {};
-            filteredData.forEach(row => {
-                if (!partnerTotals[row.owner_name]) {
-                    partnerTotals[row.owner_name] = { in: 0, out: 0, c_in: 0, c_out: 0 };
-                }
-                partnerTotals[row.owner_name].in += row.value_in;
-                partnerTotals[row.owner_name].out += row.value_out;
-                partnerTotals[row.owner_name].c_in += (row.cattle_in || 0);
-                partnerTotals[row.owner_name].c_out += (row.cattle_out || 0);
-            });
+            const partnerTotals = buildOwnerSummary(dStart, dEnd);
 
             html += `
                 <tr style="border-top: 2px solid rgba(255,255,255,0.1);">
@@ -244,10 +266,10 @@
                         <td colspan="4" style="padding: 8px 10px; color: #e2e8f0;">${owner}</td>
                         <td style="padding: 8px 10px; text-align: right; color: #34d399;">+ ${formatCurrency(totals.in)}</td>
                         <td style="padding: 8px 10px; text-align: right; color: #f87171;">- ${formatCurrency(totals.out)}</td>
-                        <td style="padding: 8px 10px; text-align: right; color: #818cf8;">${formatCurrency(totals.in - totals.out)}</td>
+                        <td style="padding: 8px 10px; text-align: right; color: #818cf8;">${formatCurrency(totals.balance)}</td>
                         <td style="padding: 8px 10px; text-align: right; color: #34d399;">+ ${totals.c_in}</td>
                         <td style="padding: 8px 10px; text-align: right; color: #f87171;">- ${totals.c_out}</td>
-                        <td style="padding: 8px 10px; text-align: right; color: #818cf8;">${totals.c_in - totals.c_out}</td>
+                        <td style="padding: 8px 10px; text-align: right; color: #818cf8;">${totals.c_balance}</td>
                     </tr>
                 `;
             });
@@ -411,16 +433,7 @@
         });
 
         if (filteredData.length > 0) {
-            const partnerTotals = {};
-            filteredData.forEach(row => {
-                if (!partnerTotals[row.owner_name]) {
-                    partnerTotals[row.owner_name] = { in: 0, out: 0, c_in: 0, c_out: 0 };
-                }
-                partnerTotals[row.owner_name].in += row.value_in;
-                partnerTotals[row.owner_name].out += row.value_out;
-                partnerTotals[row.owner_name].c_in += (row.cattle_in || 0);
-                partnerTotals[row.owner_name].c_out += (row.cattle_out || 0);
-            });
+            const partnerTotals = buildOwnerSummary(dStart, dEnd);
 
             html += `
                 <tr class="header">
@@ -434,10 +447,10 @@
                         <td colspan="4">${owner}</td>
                         <td class="number">${formatNumberBR(totals.in)}</td>
                         <td class="number">${formatNumberBR(totals.out)}</td>
-                        <td class="number">${formatNumberBR((totals.in - totals.out))}</td>
+                        <td class="number">${formatNumberBR(totals.balance)}</td>
                         <td class="number">${totals.c_in}</td>
                         <td class="number">${totals.c_out}</td>
-                        <td class="number">${totals.c_in - totals.c_out}</td>
+                        <td class="number">${totals.c_balance}</td>
                     </tr>
                 `;
             });
