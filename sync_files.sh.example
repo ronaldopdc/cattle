@@ -1,89 +1,161 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Publica ./src em produção por chave SSH (o servidor não aceita senha).
+#
+#   bash sync_files.sh            publica os arquivos que mudaram
+#   bash sync_files.sh --check    só mostra o que mudaria e testa acesso/sudo
+#   bash sync_files.sh --htaccess inclui o src/.htaccess (fica de fora por padrão)
+#
+# Roda no Git Bash (chave no Windows) ou no WSL. Não usa sshpass nem senha no
+# script: a senha do sudo remoto vem de SUDO_PASSWORD_FILE, do mesmo arquivo
+# dentro do WSL (quando roda no Git Bash) ou é perguntada no terminal.
+#
+# Para no primeiro erro, confere o md5 do pacote antes de publicar e de cada
+# arquivo em produção depois, e guarda as versões substituídas em
+# ~/cattle-backup-<data> no servidor (fora do site).
+set -euo pipefail
 
-# Configuration (Consistent with deploy.sh)
-REMOTE_HOST="seu_servidor.com"
-REMOTE_PORT="22"
-REMOTE_USER="seu_usuario"
-REMOTE_DIR="/var/www/html/cattle"
+# --- Configuração ---------------------------------------------------------
+REMOTE_HOST="${REMOTE_HOST:-seu_servidor.com}"
+REMOTE_PORT="${REMOTE_PORT:-22}"
+REMOTE_USER="${REMOTE_USER:-seu_usuario}"
+REMOTE_DIR="${REMOTE_DIR:-/var/www/html/cattle}"
+REMOTE_KEY="${REMOTE_KEY:-$HOME/.ssh/sua_chave.key}"
+SUDO_PASSWORD_FILE="${SUDO_PASSWORD_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/gestor/server-sudo-password}"
+WSL_DISTRO="${WSL_DISTRO:-Ubuntu}"
+# ---------------------------------------------------------------------------
+
+CHECK=0
+WITH_HTACCESS=0
+for arg in "$@"; do
+    case "$arg" in
+        --check) CHECK=1 ;;
+        --htaccess) WITH_HTACCESS=1 ;;
+        *) echo "Opção desconhecida: $arg" >&2; exit 2 ;;
+    esac
+done
+
+cd "$(dirname -- "${BASH_SOURCE[0]}")"
 LOCAL_SRC="./src"
 
-# Coloque a sua senha correta entre as aspas simples abaixo:
-REMOTE_PASS='sua_senha'
+[[ -r "$REMOTE_KEY" ]] || { echo "Erro: chave SSH não encontrada em $REMOTE_KEY (defina REMOTE_KEY)." >&2; exit 2; }
+SSH_OPTS=(-i "$REMOTE_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -p "$REMOTE_PORT")
+remote() { ssh "${SSH_OPTS[@]}" "$REMOTE_USER@$REMOTE_HOST" "$@"; }
 
-# Verifica se o sshpass está instalado
-if ! command -v sshpass &> /dev/null; then
-    echo "Erro: sshpass não está instalado. Por favor, instale-o para continuar."
-    exit 1
+# --- Senha do sudo remoto (nunca impressa) --------------------------------
+read_sudo_password() {
+    if [[ -r "$SUDO_PASSWORD_FILE" ]]; then
+        cat -- "$SUDO_PASSWORD_FILE"
+    elif command -v wsl.exe >/dev/null 2>&1 \
+        && wsl.exe -d "$WSL_DISTRO" -e bash -c 'test -r ~/.config/gestor/server-sudo-password' 2>/dev/null; then
+        wsl.exe -d "$WSL_DISTRO" -e bash -c 'cat ~/.config/gestor/server-sudo-password'
+    elif [[ -t 0 ]]; then
+        local p
+        read -r -s -p 'Senha do sudo no servidor: ' p
+        printf '\n' >&2
+        printf '%s' "$p"
+    else
+        echo "Erro: sem senha do sudo (defina SUDO_PASSWORD_FILE ou rode num terminal)." >&2
+        return 2
+    fi
+}
+SUDO_PASS="$(read_sudo_password | tr -d '\r\n')"
+[[ -n "$SUDO_PASS" ]] || { echo "Erro: senha do sudo vazia." >&2; exit 2; }
+
+echo "--- Sync do Cattle Invest -> $REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR ---"
+
+# --- 1. Pacote local --------------------------------------------------------
+PKG="$(mktemp -d "${TMPDIR:-/tmp}/cattle_sync.XXXXXX")"
+trap 'rm -rf "$PKG"' EXIT
+mkdir -p "$PKG/files"
+
+# Fora do pacote: config de produção, scripts de manutenção sem autenticação
+# (vazariam dados ou alterariam o banco por URL) e sobras locais.
+EXCLUDES=(
+    --exclude=./config.php
+    --exclude='debug_*.php' --exclude='fix_*.php' --exclude='update_*.php'
+    --exclude='add_*.php' --exclude='create_*_table.php' --exclude=NEW_CALCULATION_LOGIC.php
+    --exclude='temp.*' --exclude='*.bkp' --exclude='*.backup'
+)
+# O .htaccess tem php_value: se o Apache não permitir na pasta, o site inteiro
+# responde 500. Só vai quando pedido.
+[[ $WITH_HTACCESS -eq 1 ]] || EXCLUDES+=(--exclude=./.htaccess)
+
+(cd "$LOCAL_SRC" && tar cf - "${EXCLUDES[@]}" .) | (cd "$PKG/files" && tar xf -)
+(cd "$PKG/files" && find . -type f | sed 's#^\./##' | LC_ALL=C sort | while IFS= read -r f; do
+    printf '%s  %s\n' "$(md5sum < "$f" | cut -d' ' -f1)" "$f"
+done) > "$PKG/manifest.md5"
+echo "-> Pacote: $(wc -l < "$PKG/manifest.md5" | tr -d ' ') arquivos"
+
+# Script que roda no servidor. Lê a senha do sudo na primeira linha da entrada.
+cat > "$PKG/publish.sh" <<'REMOTE'
+set -euo pipefail
+STG="$1"; DST="$2"; CHECK="$3"
+IFS= read -r P || [ -n "$P" ]
+s() { printf '%s\n' "$P" | sudo -S -p '' "$@"; }
+
+cd "$STG/files"
+md5sum -c --quiet ../manifest.md5 || { echo "Erro: pacote corrompido na transferência." >&2; exit 1; }
+
+CHANGED=()
+while read -r sum f; do
+    if [ ! -f "$DST/$f" ] || [ "$(md5sum < "$DST/$f" | cut -d' ' -f1)" != "$sum" ]; then
+        CHANGED+=("$f")
+    fi
+done < ../manifest.md5
+
+s true || { echo "Erro: sudo recusou a senha." >&2; exit 1; }
+
+if [ ${#CHANGED[@]} -eq 0 ]; then
+    echo "-> Produção já está igual ao pacote. Nada a publicar."
+    exit 0
+fi
+echo "-> Arquivos a publicar (${#CHANGED[@]}):"
+printf '   %s\n' "${CHANGED[@]}"
+
+if [ "$CHECK" = 1 ]; then
+    echo "-> --check: nada foi publicado."
+    exit 0
 fi
 
-# Exporta a senha para o sshpass consumir via variável de ambiente
-# O comando tr remove possíveis quebras de linha do Windows (CRLF) que invalidam a senha no Linux
-REMOTE_PASS=$(echo "$REMOTE_PASS" | tr -d '\r')
-export SSHPASS="$REMOTE_PASS"
+BK="$HOME/cattle-backup-$(date +%Y%m%d-%H%M%S)"
+mkdir -m 700 "$BK"
+for f in "${CHANGED[@]}"; do
+    if [ -f "$DST/$f" ]; then
+        mkdir -p "$BK/$(dirname -- "$f")"
+        cp -p -- "$DST/$f" "$BK/$f"
+    fi
+done
+echo "-> Versões anteriores guardadas em $BK"
 
-echo "--- Starting Sync of Cattle Invest Files ---"
+for f in "${CHANGED[@]}"; do
+    s install -D -o www-data -g www-data -m 755 -- "$f" "$DST/$f"
+done
+s chown -R www-data:www-data "$DST"
 
-# 1. Prepare Source Code
-echo "-> Preparing source code..."
-TEMP_SYNC_DIR="./temp_sync"
-rm -rf $TEMP_SYNC_DIR
-mkdir -p $TEMP_SYNC_DIR
+# Scripts de manutenção publicados por deploys antigos não podem ficar no ar.
+s find "$DST" -maxdepth 1 -type f \( -name 'debug_*.php' -o -name 'fix_*.php' -o -name 'update_*.php' \
+    -o -name 'add_*.php' -o -name 'create_*_table.php' -o -name NEW_CALCULATION_LOGIC.php \) -print -delete
 
-# Copy src contents to temp sync folder
-cp -r $LOCAL_SRC/* $TEMP_SYNC_DIR/
+cd "$DST"
+md5sum -c --quiet "$STG/manifest.md5" || { echo "Erro: md5 em produção não confere. Backup em $BK" >&2; exit 1; }
+echo "-> md5 conferido em produção."
+REMOTE
+tr -d '\r' < "$PKG/publish.sh" > "$PKG/publish.sh.lf" && mv "$PKG/publish.sh.lf" "$PKG/publish.sh"
 
-# 2. Remove config.php to avoid overwriting production config
-echo "-> Removing config.php from sync package..."
-rm -f $TEMP_SYNC_DIR/config.php
+# --- 2. Envio para pasta privada na home do servidor -------------------------
+echo "-> Enviando pacote..."
+STG="$(tar czf - -C "$PKG" files manifest.md5 publish.sh \
+    | remote 'd=$(mktemp -d "$HOME/cattle-sync.XXXXXX") && tar xzf - -C "$d" && echo "$d"')"
+[[ -n "$STG" ]] || { echo "Erro: envio falhou." >&2; exit 1; }
 
-# 2b. Defense-in-depth: strip any development/maintenance script that might
-# still live under ./src. These scripts now live OUTSIDE src (in ./scripts) and
-# are not synced, but if one is ever added back into src by mistake it must NOT
-# reach production: they have NO authentication and would be publicly reachable
-# by URL (data exposure / destructive DB writes).
-echo "-> Removing development/maintenance scripts from sync package (safety)..."
-rm -f $TEMP_SYNC_DIR/debug_*.php
-rm -f $TEMP_SYNC_DIR/NEW_CALCULATION_LOGIC.php
-rm -f $TEMP_SYNC_DIR/fix_*.php
-rm -f $TEMP_SYNC_DIR/update_*.php
-rm -f $TEMP_SYNC_DIR/add_*.php
-rm -f $TEMP_SYNC_DIR/create_*_table.php
+# --- 3. Publicação --------------------------------------------------------
+status=0
+printf '%s\n' "$SUDO_PASS" | remote "bash '$STG/publish.sh' '$STG' '$REMOTE_DIR' '$CHECK'" || status=$?
+unset SUDO_PASS
+remote "rm -rf '$STG'" || true
 
-# 3. Transferindo os arquivos para pasta temporária no servidor
-echo "-> Transferindo arquivos via SCP..."
-REMOTE_TEMP="/tmp/cattle_sync_temp"
-
-# Limpa e cria pasta temporária no servidor
-sshpass -e ssh -T -o StrictHostKeyChecking=no -p $REMOTE_PORT $REMOTE_USER@$REMOTE_HOST << EOF
-    rm -rf $REMOTE_TEMP
-    mkdir -p $REMOTE_TEMP
-EOF
-
-# Envia os arquivos para a pasta temporária (ronaldo tem permissão total aqui)
-sshpass -e scp -o StrictHostKeyChecking=no -P $REMOTE_PORT -r $TEMP_SYNC_DIR/* $REMOTE_USER@$REMOTE_HOST:$REMOTE_TEMP/
-
-# 4. Movendo para o diretório final com permissões de sudo
-echo "-> Publicando arquivos em $REMOTE_DIR e ajustando permissões..."
-sshpass -e ssh -T -o StrictHostKeyChecking=no -p $REMOTE_PORT $REMOTE_USER@$REMOTE_HOST << EOF
-    echo "$REMOTE_PASS" | sudo -S mkdir -p $REMOTE_DIR
-    echo "$REMOTE_PASS" | sudo -S cp -rf $REMOTE_TEMP/* $REMOTE_DIR/
-    # Remove from PRODUCTION any development/maintenance scripts that may have
-    # been published by earlier deploys. These have no authentication and are a
-    # security risk (data exposure / destructive DB writes via public URL).
-    echo "$REMOTE_PASS" | sudo -S rm -f $REMOTE_DIR/debug_*.php
-    echo "$REMOTE_PASS" | sudo -S rm -f $REMOTE_DIR/NEW_CALCULATION_LOGIC.php
-    echo "$REMOTE_PASS" | sudo -S rm -f $REMOTE_DIR/fix_*.php
-    echo "$REMOTE_PASS" | sudo -S rm -f $REMOTE_DIR/update_*.php
-    echo "$REMOTE_PASS" | sudo -S rm -f $REMOTE_DIR/add_*.php
-    echo "$REMOTE_PASS" | sudo -S rm -f $REMOTE_DIR/create_*_table.php
-    echo "$REMOTE_PASS" | sudo -S chown -R www-data:www-data $REMOTE_DIR
-    echo "$REMOTE_PASS" | sudo -S chmod -R 755 $REMOTE_DIR
-    rm -rf $REMOTE_TEMP
-EOF
-
-# 5. Local Cleanup
-echo "-> Limpando arquivos locais..."
-rm -rf $TEMP_SYNC_DIR
-
-echo "--- Sync Complete! ---"
-echo "Files synced to: $REMOTE_HOST:$REMOTE_DIR"
+if [[ $status -ne 0 ]]; then
+    echo "--- FALHOU (código $status). Veja as mensagens acima. ---" >&2
+    exit $status
+fi
+echo "--- Sync concluído. ---"
